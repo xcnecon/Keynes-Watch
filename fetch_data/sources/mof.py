@@ -4,9 +4,9 @@ MOFFetcher -- fetcher for Ministry of Finance land transfer revenue data.
 Series:
     mof_land_revenue    国有土地使用权出让收入 (from monthly fiscal reports)
 
-Source: 财政部国库司 https://gks.mof.gov.cn/tongjishuju/
+Source: 财政部「全国财政收支情况」汇总页与国库司月度报告
 Data:   Monthly cumulative YTD values, published ~17-25 days after period end.
-        12 reports per year (Jan-Feb combined, Q1/H1/Q3 use special names).
+        Jan-Feb are usually combined, and Q1/H1/Q3 use special names.
 
 Requires: pip install requests beautifulsoup4
 """
@@ -14,11 +14,13 @@ Requires: pip install requests beautifulsoup4
 import os
 import re
 import sys
-import time
+import unicodedata
 from calendar import monthrange
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date
+from datetime import date, timedelta
+from urllib.parse import urljoin
 
+import requests
 from bs4 import BeautifulSoup
 
 _project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
@@ -30,7 +32,8 @@ from fetch_data.base import BaseFetcher
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
-MOF_BASE_URL = 'https://gks.mof.gov.cn/tongjishuju/'
+MOF_BASE_URL = 'https://www.mof.gov.cn/zhengwuxinxi/redianzhuanti/quanguocaizhengshouzhiqingkuang/'
+MOF_REPORT_BASE = 'https://gks.mof.gov.cn/tongjishuju/'
 MOF_HEADERS = {
     'User-Agent': ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
                    'AppleWebKit/537.36 (KHTML, like Gecko) '
@@ -65,8 +68,6 @@ class MOFFetcher(BaseFetcher):
                 'land_revenue', 'land_revenue_yoy',
                 'land_expenditure', 'land_expenditure_yoy',
             ],
-            'strategy': 'truncate',
-            'fetch_func': '_fetch_land_revenue',
         },
     ]
 
@@ -98,16 +99,20 @@ class MOFFetcher(BaseFetcher):
     def fetch_series(self, series_config):
         """Fetch and store one MOF series."""
         table = series_config['table']
-        fetch_func = getattr(self, series_config['fetch_func'])
-
         conn = self.get_connection()
         try:
             self.ensure_table(conn, series_config['create_sql'])
-            rows = fetch_func()
-            self.logger.info(f"  Got {len(rows)} rows for {table}")
-            self.truncate_and_insert(
-                conn, table, series_config['columns'], rows
-            )
+            cur = conn.cursor()
+            try:
+                cur.execute("SELECT period FROM mof_land_revenue")
+                existing = {period for period, in cur.fetchall()}
+            finally:
+                cur.close()
+            rows, failed = self._fetch_land_revenue(existing)
+            self.upsert_rows(conn, table, series_config['columns'], rows,
+                             on_duplicate_update=series_config['columns'][1:], coalesce=True)
+            if failed:
+                raise RuntimeError(f'MOF reports unavailable for {sorted(failed)}')
         finally:
             if conn.is_connected():
                 conn.close()
@@ -122,71 +127,31 @@ class MOFFetcher(BaseFetcher):
         Returns list of (title, url, report_date_str) sorted newest first.
         """
         reports = []
-        total_pages = 4  # fallback, updated from first page pagination
-
-        for page_idx in range(100):  # safety cap
-            if page_idx > 0 and page_idx >= total_pages:
-                break
-
-            suffix = '' if page_idx == 0 else f'index_{page_idx}.htm'
-            page_url = MOF_BASE_URL + suffix
-            try:
-                resp = self.retry_call(
-                    lambda u=page_url: self._get(
-                        u, headers=MOF_HEADERS, timeout=30),
-                    max_retries=3, backoff=3,
-                    label=f'listing {suffix or "index"}',
-                )
-                resp.encoding = 'utf-8'
-                if resp.status_code == 404:
-                    self.logger.info(f"  Page {page_idx+1} returned 404, stopping")
-                    break
-                if resp.status_code != 200:
-                    self.logger.warning(
-                        f"  Listing page returned {resp.status_code}: {page_url}")
-                    continue
-            except Exception as e:
-                self.logger.warning(f"  Failed to fetch listing page: {e}")
-                continue
-
+        page_count = 1
+        page = 0
+        while page < page_count:
+            url = urljoin(MOF_BASE_URL, f'index_{page}.html' if page else '')
+            resp = self._get(url, headers=MOF_HEADERS, timeout=30)
+            resp.raise_for_status()
+            resp.encoding = 'utf-8'
+            if page == 0:
+                match = re.search(r'\bcountPage\s*=\s*(\d+)', resp.text)
+                if not match:
+                    raise ValueError('MOF archive pagination not found')
+                page_count = int(match[1])
             soup = BeautifulSoup(resp.text, 'html.parser')
-
-            # Auto-detect total pages from pagination links on first page
-            if page_idx == 0:
-                for a in soup.find_all('a', href=True):
-                    m = re.search(r'index_(\d+)\.htm', a['href'])
-                    if m:
-                        total_pages = max(total_pages, int(m.group(1)) + 1)
-                self.logger.info(f"  Detected {total_pages} listing pages")
-
-            page_count = 0
-            for li in soup.find_all('li'):
-                a = li.find('a')
+            for li in soup.select('li'):
+                a = li.select_one('a[href]')
                 if not a:
                     continue
-                title = (a.get('title', '') or a.get_text(strip=True))
-                # Only keep "财政收支情况" reports
-                if '财政收支' not in title:
+                title = a.get('title') or a.get_text(strip=True)
+                if '财政收支情况' not in title:
                     continue
-
-                href = a.get('href', '')
-                if href.startswith('./'):
-                    href = href[2:]
-                full_url = MOF_BASE_URL + href
-
-                # Extract publication date from trailing text in <li>
-                li_text = li.get_text()
-                date_m = re.search(r'(\d{4}-\d{2}-\d{2})', li_text)
-                report_date = date_m.group(1) if date_m else None
-
-                reports.append((title, full_url, report_date))
-                page_count += 1
-
-            self.logger.info(
-                f"  Page {page_idx+1}/{total_pages}: {page_count} fiscal reports")
-            self.rate_limit_pause(1.0)
-
-        self.logger.info(f"  Found {len(reports)} fiscal reports on listing pages")
+                report_url = urljoin(url, a['href'])
+                published = re.search(r'\d{4}-\d{2}-\d{2}', li.get_text())
+                reports.append((title, report_url, published[0] if published else None))
+            page += 1
+            self.rate_limit_pause(0.5)
         return reports
 
     # -----------------------------------------------------------------------
@@ -228,13 +193,13 @@ class MOFFetcher(BaseFetcher):
             return date(year, 9, 30)
 
         # "N月财政收支" — single month label = cumulative through month N
-        m = re.search(r'(\d{1,2})月财政收支', t)
+        m = re.search(r'(\d{1,2})月(?:份)?财政收支', t)
         if m:
             end_month = int(m.group(1))
             return date(year, end_month, monthrange(year, end_month)[1])
 
         # Full year: "YYYY年财政收支情况" with no month
-        if re.search(r'\d{4}年财政收支', t):
+        if re.search(r'\d{4}年(?:全国)?财政收支', t):
             return date(year, 12, 31)
 
         return None
@@ -249,20 +214,28 @@ class MOFFetcher(BaseFetcher):
         Handles: 增长/下降 X.X%, and 持平 (0% YoY).
         Returns (None, None) if not found.
         """
-        # Standard: 增长/下降 + percentage
-        m = re.search(
-            prefix + r'(\d+)亿元[，,]\s*(?:同比|比上年)(增长|下降)([\d.]+)%', text)
-        if m:
-            amount = float(m.group(1))
-            yoy = float(m.group(3))
-            if m.group(2) == '下降':
-                yoy = -yoy
-            return amount, yoy
-        # Flat: 持平 (0% YoY)
-        m = re.search(prefix + r'(\d+)亿元[，,。].{0,20}持平', text)
-        if m:
-            return float(m.group(1)), 0.0
-        return None, None
+        match = re.search(prefix + r'(?:为)?(\d+(?:\.\d+)?)亿元', text)
+        if match:
+            amount = float(match[1])
+            clause = text[match.end():].lstrip('，,')
+        else:
+            # Some older reports publish year-on-year growth without the amount.
+            match = re.search(prefix + r'(?=(?:同比)?(?:增长|下降))', text)
+            if not match:
+                return None, None
+            amount = None
+            clause = text[match.end():]
+        comparator = r'(?:同比|比(?:上年|去年)(?:同期)?)?'
+        # Older reports state the absolute change first, then its percentage.
+        delta = r'(?:(?:增加|减少)[\d.]+亿元[，,])?'
+        growth = re.match(comparator + delta + r'(增长|下降)([\d.]+)%', clause)
+        if growth:
+            magnitude = float(growth[2])
+            return amount, -magnitude if growth[1] == '下降' else magnitude
+        if amount is None:
+            return None, None
+        flat = re.match(r'(?:同比|与(?:上年|去年)(?:同期)?(?:相比)?)?持平', clause)
+        return amount, 0.0 if flat else None
 
     def _parse_report(self, html):
         """Extract land revenue data from a fiscal report HTML page.
@@ -274,164 +247,69 @@ class MOFFetcher(BaseFetcher):
         editor = soup.find(class_='TRS_Editor')
         text = editor.get_text() if editor else soup.get_text()
 
+        text = re.sub(r'\s+', '', unicodedata.normalize('NFKC', text))
         result = {}
         result['gov_fund_revenue'], result['gov_fund_revenue_yoy'] = \
-            self._extract_amount_yoy('全国政府性基金预算收入', text)
+            self._extract_amount_yoy('全国政府性基金(?:预算)?收入', text)
         result['land_revenue'], result['land_revenue_yoy'] = \
             self._extract_amount_yoy('国有土地使用权出让收入', text)
         result['land_expenditure'], result['land_expenditure_yoy'] = \
-            self._extract_amount_yoy('国有土地使用权出让收入相关支出', text)
+            self._extract_amount_yoy('国有土地使用权出让收入(?:相关支出|安排的支出)', text)
         return result
 
-    # -----------------------------------------------------------------------
-    # Single report fetch with robust retry (detects 502 in body too)
-    # -----------------------------------------------------------------------
-    def _fetch_one_report(self, url, period, max_retries=5, backoff=3):
-        """Fetch and parse one report page with retry on server errors.
-
-        Returns:
-            dict with data if land revenue found,
-            'NO_DATA' if page loaded OK but has no land revenue (don't retry),
-            None if server error after all retries (retry-able).
-        """
-        for attempt in range(1, max_retries + 1):
+    def _fetch_one_report(self, url):
+        # The ministry also publishes Treasury Department articles in its
+        # general-office archive with the same publication month and document ID.
+        urls = [url]
+        if url.startswith(MOF_REPORT_BASE):
+            suffix = url[len(MOF_REPORT_BASE):]
+            urls.append(urljoin('https://bgt.mof.gov.cn/zhuantilanmu/rdwyh/czyw/', suffix))
+            urls.append(urljoin('https://m.mof.gov.cn/czsj/', suffix))
+        for candidate in urls:
             try:
-                resp = self._get(url, headers=MOF_HEADERS, timeout=30)
+                resp = self._get(candidate, headers=MOF_HEADERS, timeout=20)
+                resp.raise_for_status()
                 resp.encoding = 'utf-8'
-
-                # Server error — retry
-                if (resp.status_code in (502, 503, 504)
-                        or '502 Bad Gateway' in resp.text[:500]):
-                    self.logger.warning(
-                        f"  {period} attempt {attempt}/{max_retries}: 502")
-                    if attempt < max_retries:
-                        time.sleep(backoff * attempt)
+                if ('502 Bad Gateway' in resp.text[:500] or
+                        not re.search(r'预算收入|财政收入|基金收入', resp.text)):
                     continue
-
-                if resp.status_code != 200:
-                    self.logger.warning(
-                        f"  {period}: HTTP {resp.status_code}, skipping")
-                    return 'NO_DATA'
-
-                # Page loaded OK — parse
                 data = self._parse_report(resp.text)
-                if data.get('land_revenue'):
-                    return data
+                return data
+            except (requests.RequestException, ValueError) as exc:
+                self.logger.warning(f'MOF report {candidate}: {exc}')
+        raise RuntimeError(f'Could not read MOF publication {url}')
 
-                # Page loaded but no land revenue — report genuinely
-                # doesn't contain this data, do NOT retry
-                self.logger.info(
-                    f"  {period}: report loaded OK but no land revenue data")
-                return 'NO_DATA'
-
-            except Exception as e:
-                self.logger.warning(
-                    f"  {period} attempt {attempt}/{max_retries}: {e}")
-                if attempt < max_retries:
-                    time.sleep(backoff * attempt)
-
-        return None
-
-    # -----------------------------------------------------------------------
-    # Main fetch
-    # -----------------------------------------------------------------------
-    def _fetch_land_revenue(self):
-        """Scrape all fiscal reports and extract land revenue data.
-
-        Two-pass approach: first pass scrapes all, second pass retries failures.
-        Returns list of tuples matching SERIES columns order.
-        """
+    def _fetch_land_revenue(self, existing):
         reports = self._get_report_links()
         if not reports:
-            raise RuntimeError("No MOF fiscal report links found")
-
-        rows = []
-        failed = []
-
-        # --- Pass 1: parallel fetch with 5 threads ---
-        valid_reports = []
-        for title, url, report_date_str in reports:
+            raise RuntimeError('No MOF fiscal report links found')
+        # Revisit recent releases for revisions, and retry historical gaps.
+        recent = max(existing) - timedelta(days=45) if existing else date.min
+        pending = {}
+        for title, url, published in reports:
             period = self._parse_period(title)
-            if not period:
-                self.logger.warning(f"  Skipping (cannot parse period): {title}")
-                continue
-            valid_reports.append((title, url, report_date_str, period))
-
+            if period and (period not in existing or period >= recent):
+                pending.setdefault(period, (url, published))
+        rows, failed = [], []
         with ThreadPoolExecutor(max_workers=5) as executor:
-            futures = {
-                executor.submit(self._fetch_one_report, url, period): (title, url, report_date_str, period)
-                for title, url, report_date_str, period in valid_reports
-            }
+            futures = {executor.submit(self._fetch_one_report, url): (period, published)
+                       for period, (url, published) in pending.items()}
             for future in as_completed(futures):
-                title, url, report_date_str, period = futures[future]
+                period, published = futures[future]
                 try:
-                    result = future.result()
-                except Exception as e:
-                    self.logger.error(f"  {period} FAILED: {e}")
-                    failed.append((title, url, report_date_str, period))
+                    data = future.result()
+                except Exception as exc:
+                    self.logger.error(f'MOF {period}: {exc}')
+                    failed.append(period)
                     continue
-                if isinstance(result, dict):
-                    rows.append((
-                        period, report_date_str,
-                        result.get('gov_fund_revenue'), result.get('gov_fund_revenue_yoy'),
-                        result.get('land_revenue'), result.get('land_revenue_yoy'),
-                        result.get('land_expenditure'), result.get('land_expenditure_yoy'),
-                    ))
-                    self.logger.info(
-                        f"  {period} | land={result['land_revenue']}亿元 "
-                        f"yoy={result.get('land_revenue_yoy')}%")
-                elif result is None:
-                    # Server error — worth retrying later
-                    failed.append((title, url, report_date_str, period))
-
-        # --- Pass 2: retry server-error failures only ---
-        if failed:
-            self.logger.info(
-                f"  Pass 2: retrying {len(failed)} server-error reports...")
-            time.sleep(5)
-
-            unrecovered = []
-            for title, url, report_date_str, period in failed:
-                self.logger.info(f"  Retrying: {period}")
-                try:
-                    result = self._fetch_one_report(
-                        url, period, max_retries=10, backoff=5)
-                except Exception as e:
-                    self.logger.error(f"  {period} | retry raised: {e}")
-                    unrecovered.append(period)
-                    self.rate_limit_pause(1.0)
-                    continue
-
-                if isinstance(result, dict):
-                    rows.append((
-                        period, report_date_str,
-                        result.get('gov_fund_revenue'),
-                        result.get('gov_fund_revenue_yoy'),
-                        result.get('land_revenue'),
-                        result.get('land_revenue_yoy'),
-                        result.get('land_expenditure'),
-                        result.get('land_expenditure_yoy'),
-                    ))
-                    self.logger.info(
-                        f"  {period} | RECOVERED land={result['land_revenue']}亿元")
-                else:
-                    self.logger.error(
-                        f"  {period} | FAILED after all retries")
-                    if result is None:
-                        unrecovered.append(period)
-                self.rate_limit_pause(1.0)
-
-            if unrecovered:
-                periods = ', '.join(str(p) for p in sorted(unrecovered))
-                raise RuntimeError(
-                    "MOF land revenue refresh is incomplete; refusing to "
-                    f"replace existing table. Unrecovered periods: {periods}"
-                )
-
-        rows.sort(key=lambda r: r[0])
-        if not rows:
-            raise RuntimeError("No MOF land revenue rows parsed")
-        return rows
+                if data['land_revenue'] is not None or data['land_revenue_yoy'] is not None:
+                    rows.append((period, published, data['gov_fund_revenue'],
+                                 data['gov_fund_revenue_yoy'], data['land_revenue'],
+                                 data['land_revenue_yoy'], data['land_expenditure'],
+                                 data['land_expenditure_yoy']))
+        if not rows and not existing:
+            raise RuntimeError('No MOF land revenue rows parsed')
+        return sorted(rows), failed
 
 
 if __name__ == '__main__':

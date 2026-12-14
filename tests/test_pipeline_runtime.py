@@ -68,6 +68,7 @@ def test_status_file_failure_does_not_fail_collection(tmp_path, monkeypatch):
 def test_nbs_throttle_stops_further_network_calls(failure):
     fetcher = NBSFetcher()
     fetcher.session = Mock()
+    fetcher.rate_limit_pause = Mock()
     response = fetcher.session.post.return_value
     response.status_code = int(failure) if failure.isdigit() else 200
     if failure == 'empty':
@@ -86,6 +87,7 @@ def test_nbs_throttle_stops_further_network_calls(failure):
 def test_nbs_success_resets_consecutive_throttle_count():
     fetcher = NBSFetcher()
     fetcher.session = Mock()
+    fetcher.rate_limit_pause = Mock()
     response = fetcher.session.post.return_value
     response.status_code = 403
     for _ in range(fetcher.WAF_STRIKE_LIMIT - 1):
@@ -99,6 +101,28 @@ def test_nbs_success_resets_consecutive_throttle_count():
         fetcher._v2_post_json({}, 'fixture')
     assert fetcher._waf_strikes == 1
     assert not fetcher._waf_tripped
+
+
+def test_nbs_shares_request_spacing_across_catalogs(monkeypatch):
+    now = 100.0
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    clock = Mock()
+    clock.monotonic.side_effect = lambda: now
+    monkeypatch.setattr('fetch_data.sources.nbs.time', clock)
+    fetcher = NBSFetcher()
+    fetcher.rate_limit_pause = Mock(side_effect=advance)
+    fetcher.session = Mock()
+    fetcher.session.post.return_value.status_code = 200
+    fetcher._v2_post_json({}, 'city')
+    advance(0.25)
+    fetcher._v2_post_json({}, 'macro')
+    advance(2.0)
+    fetcher._v2_post_json({}, 'retail')
+    fetcher.rate_limit_pause.assert_called_once_with(1.25)
 
 
 @pytest.mark.parametrize('city,returned,accepted', [

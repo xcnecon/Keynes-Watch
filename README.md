@@ -18,8 +18,9 @@ invoke the fetchers or configure your own scheduler. Historical coverage and
 availability depend on each source.
 
 The project was created by [Chenning Xu](https://www.linkedin.com/in/chenning-xu/).
-The September 2026 synchronization is described in
-[the comparison and migration notes](docs/sync-2026-09-19.md).
+See [Updating an existing database](#updating-an-existing-database) for the
+December 2026 changes and [the September migration notes](docs/sync-2026-09-19.md)
+for earlier fixes.
 
 ## What the data looked like on keyneswatch.com
 
@@ -185,7 +186,7 @@ Large and small-to-medium institutions, with the spread shaded. Table <code>pboc
 | `treasury` | Nominal and real Treasury yield curves |
 | `indeed` | Indeed Hiring Lab wage and job-posting CSV snapshots |
 | `pboc` | LPR, money supply, social financing, credit, reserve ratios, SHIBOR, policy rates, balance sheet, OMO, FR/FDR repo fixing rates |
-| `nbs` | Real estate climate, 70-city house prices, macro real estate indicators, annual flow-of-funds accounts, monthly retail sales |
+| `nbs` | Real estate climate (archived through December 2025), 70-city house prices, macro real estate indicators, annual flow-of-funds accounts, monthly retail sales |
 | `mof` | Land transfer revenue from monthly fiscal reports |
 
 The fetchers use official APIs and releases, AKShare adapters, and Indeed's
@@ -291,17 +292,40 @@ runs sequentially within a checkout; status-file locking is process-local.
 
 ## Updating an existing database
 
-Ordinary runs now re-read revised FRED observations, repair MTS fiscal-year
+The December 2026 update keeps the existing tables and column names.
+The next normal run applies the changes. To refresh the affected sources
+separately, run the following commands against your configured database.
+
+```bash
+python -m fetch_data.run --source treasury --series real_yield_curve
+python -m fetch_data.run --source pboc --series pboc_shibor
+python -m fetch_data.run --source pboc --series pboc_omo
+python -m fetch_data.run --source nbs
+python -m fetch_data.run --source mof
+```
+
+The nominal Treasury yield curve starts in 1990 and the real curve in 2003.
+An existing table resumes from its latest year. Historical coverage of MTS
+and withheld tax depends on the available API history and any local seed
+files. The repository does not include those files.
+
+SHIBOR updates use eight tenors from Eastmoney and revisit the last 31 days
+for revisions. PBOC reverse repo notices can report overnight volume without
+a rate. The pipeline leaves that rate NULL and checks for missing overnight
+history starting on June 29, 2026. Ministry of Finance updates revisit recent
+reports and missing periods, including reports that give only a growth rate.
+
+NBS house prices, national real estate indicators, retail sales and flow of
+funds use the data-release API with shared request pacing. National real
+estate data covers 36 indicators across eight monthly catalogs and retains
+the existing A06 codes. Where available, official releases fill missing cells
+without replacing more precise data. If NBS throttles a run, retry later.
+
+Ordinary runs also re-read revised FRED observations, repair MTS fiscal-year
 mapping and Treasury maturity summaries, refill lagging NY Fed operation types,
 and correct PBOC zero-allotment notices to a NULL rate with zero volume.
-See [migration notes](docs/sync-2026-09-19.md) for targeted commands.
-
-NBS house prices use the newer city-price API with response-city validation;
-retail sales and flow-of-funds also use the newer data-release API. Official
-press releases provide fallbacks where implemented. NBS throttling can stop
-API requests for the remainder of a run; retry later instead of increasing
-parallelism. The national real-estate macro fetcher still uses the legacy
-easyquery endpoint with a press-release fallback.
+The [September migration notes](docs/sync-2026-09-19.md) give commands for
+those corrections.
 
 Optional NBS full-history refreshes, in Bash:
 

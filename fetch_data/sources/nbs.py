@@ -4,21 +4,20 @@ NBSFetcher -- fetcher for National Bureau of Statistics data.
 Series:
     nbs_real_estate_climate    国房景气指数 (via AKShare)
     nbs_house_price            70城住宅价格指数 — 汇总 + 分面积 (via NBS 新版数据发布库 API「主要城市月度价格」+ 官方新闻稿回退)
-    nbs_real_estate_macro      全国房地产月度宏观数据 — 9大类 (via NBS easyquery API, dbcode=hgyd)
+    nbs_real_estate_macro      全国房地产月度宏观数据 (via NBS 新版月度库与新闻稿)
     cn_flow_of_funds           资金流量表（非金融交易）年度 1992+ (via NBS 新版数据发布库 API)
     nbs_retail_sales           社会消费品零售总额月度 1984+ (via NBS 新版数据发布库 API + 官方新闻稿回退)
 
 Requires: pip install akshare lxml
 """
 
-import json
 import os
 import re
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from io import StringIO
 from urllib.parse import urljoin
 
@@ -103,7 +102,6 @@ HP_CITIES = [
     ('银川', '640100'), ('乌鲁木齐', '650100'),
 ]
 
-NBS_API_URL = 'https://data.stats.gov.cn/easyquery.htm'
 NBS_RELEASE_LIST_URL = 'https://www.stats.gov.cn/sj/zxfb/'
 NBS_RELEASE_HEADERS = {
     'User-Agent': ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
@@ -111,20 +109,61 @@ NBS_RELEASE_HEADERS = {
                    'Chrome/131.0.0.0 Safari/537.36'),
 }
 
-# ---------------------------------------------------------------------------
-# NBS easyquery API — 全国房地产月度宏观指标分类 (dbcode=hgyd)
-# Parent: A06 = "房地产"
-# ---------------------------------------------------------------------------
-NBS_MACRO_CATEGORIES = {
-    'A0601': '房地产开发投资情况',
-    'A0602': '房地产开发投资实际到位资金',
-    'A0603': '房地产土地开发与销售情况',
-    'A0604': '房地产施工、竣工面积',
-    'A0605': '商品住宅施工、竣工面积',
-    'A0608': '商品房销售面积',
-    'A0609': '商品房销售额',
-    'A060A': '商品住宅销售面积',
-    'A060B': '商品住宅销售额',
+# Monthly database catalog IDs and indicator IDs. Keep the established A06
+# keys used in stored history and the chart's topic selectors.
+MACRO_V2_INDICATORS = {
+    '9206137ccf03460daa74b7799e0f3c31': {  # 房地产开发投资情况
+        'bfb626c0dfa04afab67937c452ca9f50': 'A060101',  # 房地产投资_累计值 (亿元)
+        '205e08cba8c2409980db58c98da91b6f': 'A060102',  # 房地产投资_累计增长 (%)
+        'f6c2584119124db1bd7672ae7147b9e8': 'A060105',  # 房地产住宅投资_累计值 (亿元)
+        '21743217a484413fb02c09259cdf6bc0': 'A060106',  # 房地产住宅投资_累计增长 (%)
+        '7a9ddb57b29543d281f0e40bea8f423b': 'A06010D',  # 房地产办公楼投资累计值 (亿元)
+        '3125e9785d8b4704b3bb81d0a0835ab8': 'A06010E',  # 房地产办公楼投资累计增长 (%)
+        'bc9c992dad674275b8e18c7057a485c9': 'A06010F',  # 房地产商业营业用房投资累计值 (亿元)
+        'ed6e3578ab8d49af8a0d5e2a281c33fa': 'A06010G',  # 房地产商业营业用房投资累计增长 (%)
+    },
+    '4c5a2c305155451f99abf94e42305ba2': {  # 房地产开发投资实际到位资金
+        'd43adb048a744b60bdc1621c967a5331': 'A060205',  # 房地产投资本年资金来源小计累计值 (亿元)
+        'e3c3d04b40fc41348a82eb8b6fdcb28b': 'A060206',  # 房地产投资本年资金来源小计累计增长 (%)
+        '491731775fdc444393c3bc4fbe18f053': 'A060207',  # 房地产投资国内贷款累计值 (亿元)
+        '4d609e39f8404f01aa1f7203caa32020': 'A060208',  # 房地产投资国内贷款累计增长 (%)
+        '5b5ef68f744148168361b4fd3a5d8d4c': 'A060209',  # 房地产投资利用外资累计值 (亿元)
+        '826afeda1dfd4e6a9f3fea00a1c9cce2': 'A06020A',  # 房地产投资利用外资累计增长 (%)
+        '38e2f5a7c44043a2bb30c8a0552c9edc': 'A06020B',  # 房地产投资自筹资金累计值 (亿元)
+        'db918b1f89a2441dbee1d2cce8e76853': 'A06020C',  # 房地产投资自筹资金累计增长 (%)
+    },
+    'cac0766314e045ea82f69886aabd31b0': {  # 房地产施工、竣工面积
+        '9ed8eb38cd5a4dbc8bc340883fb8754d': 'A060401',  # 房地产施工面积累计值 (万平方米)
+        'ef1eeecd33c64b9ab5f6f180b3bb65d9': 'A060402',  # 房地产施工面积累计增长 (%)
+        '17660a75e3494e389bad3658ff124995': 'A060403',  # 房地产新开工施工面积累计值 (万平方米)
+        'd0bfd7e4b56a4bb98cea7cfd141475d9': 'A060404',  # 房地产新开工施工面积累计增长 (%)
+        'a0def4ba92f94107b884c46b70adc08b': 'A060405',  # 房地产竣工面积累计值 (万平方米)
+        '526de94de84b4b08a898d94a212d18b8': 'A060406',  # 房地产竣工面积累计增长 (%)
+    },
+    'b89b1c4685674078aeca9a516a30a06b': {  # 商品住宅施工、竣工面积
+        'e5df14b672194243abb60e24d85d9ccd': 'A060501',  # 商品住宅施工面积累计值 (万平方米)
+        '17a27029dc054d96bdd8b5d14e641a7b': 'A060502',  # 商品住宅施工面积累计增长 (%)
+        '0526625e419e4b19b735af0d0927db90': 'A060503',  # 商品住宅新开工施工面积累计值 (万平方米)
+        '9dd8b489a2734afc9e0fdaa53cc25755': 'A060504',  # 商品住宅新开工施工面积累计增长 (%)
+        '47dffc344ec34bdc955dab3f50f8bb3d': 'A060505',  # 商品住宅竣工面积累计值 (万平方米)
+        '92f21b0f039c446bb4df794420d20217': 'A060506',  # 商品住宅竣工面积累计增长 (%)
+    },
+    '0ae633cdb85f4a8397650831b2b27e50': {  # 新建商品房销售面积
+        'd353226cf0434c929b6299f8d4987754': 'A060801',  # 新建商品房销售面积累计值 (万平方米)
+        '50a37fbef1d04be68f15d82b711783bf': 'A060802',  # 新建商品房销售面积累计增长 (%)
+    },
+    '5530aa75038249fab2e5e10a9997c18b': {  # 新建商品房销售额
+        '090ed0c087024014a7fe903e409958df': 'A060901',  # 新建商品房销售额累计值 (亿元)
+        '4617f4bb61234af9ab075b3695a1f0bf': 'A060902',  # 新建商品房销售额累计增长 (%)
+    },
+    'e9bb62c29eaa49f0b6e88548fc3924aa': {  # 商品住宅销售面积
+        'd324a9c4f1a34dd2b38a85e979a54554': 'A060A01',  # 商品住宅销售面积累计值 (万平方米)
+        '206c52536182472aae8e01b52aaeb201': 'A060A02',  # 商品住宅销售面积累计增长 (%)
+    },
+    '9756d668012e4c96807ef1ea1749319c': {  # 商品住宅销售额
+        '375ffa7283dd458c9a3bcb1f4929537e': 'A060B01',  # 商品住宅销售额累计值 (亿元)
+        '2de1944906984790bc41d58d7c0cb885': 'A060B02',  # 商品住宅销售额累计增长 (%)
+    },
 }
 
 # ---------------------------------------------------------------------------
@@ -413,6 +452,24 @@ RETAIL_RELEASE_LABEL2CODE = {
 RETAIL_FIELDS = ['monthly_value', 'monthly_yoy', 'ytd_value', 'ytd_yoy']
 
 
+def latest_complete_fof_year(cursor):
+    """Return the latest year with all the core flow-of-funds observations."""
+    placeholders = ', '.join(['%s'] * len(FOF_CORE_VARIABLES))
+    cursor.execute(
+        f"""
+        SELECT `year` FROM cn_flow_of_funds
+        WHERE variable IN ({placeholders}) AND value IS NOT NULL
+        GROUP BY `year`
+        HAVING COUNT(DISTINCT variable) = %s
+        ORDER BY CAST(`year` AS UNSIGNED) DESC
+        LIMIT 1
+        """,
+        (*FOF_CORE_VARIABLES, len(FOF_CORE_VARIABLES)),
+    )
+    row = cursor.fetchone()
+    return int(row[0]) if row else None
+
+
 class NBSFetcher(BaseFetcher):
     """Fetches NBS real estate data."""
 
@@ -425,6 +482,7 @@ class NBSFetcher(BaseFetcher):
         self._waf_strikes = 0
         self._waf_tripped = False
         self._waf_lock = threading.Lock()
+        self._next_v2_request = 0.0
 
     SERIES = [
         {
@@ -488,6 +546,7 @@ class NBSFetcher(BaseFetcher):
                                'used_90below_mom', 'used_90below_yoy',
                                'used_90to144_mom', 'used_90to144_yoy',
                                'used_144above_mom', 'used_144above_yoy'],
+            'coalesce_update': True,
             'fetch_func': '_fetch_house_price',
         },
         {
@@ -502,7 +561,7 @@ class NBSFetcher(BaseFetcher):
                 )
             """,
             'columns': ['record_date', 'indicator_code', 'indicator_name', 'value'],
-            'strategy': 'truncate',
+            'strategy': 'upsert',
             'update_columns': ['indicator_name', 'value'],
             'fetch_func': '_fetch_real_estate_macro',
         },
@@ -566,30 +625,6 @@ class NBSFetcher(BaseFetcher):
         if val is None or (isinstance(val, float) and pd.isna(val)):
             return ''
         return re.sub(r'[\s\u3000\xa0]+', '', str(val)).strip()
-
-    @staticmethod
-    def _nbs_json(resp):
-        if resp.status_code != 200:
-            snippet = resp.text[:200].replace('\n', ' ')
-            raise ValueError(f"NBS API HTTP {resp.status_code}: {snippet}")
-        try:
-            return resp.json()
-        except ValueError as exc:
-            snippet = resp.text[:200].replace('\n', ' ')
-            raise ValueError(f"NBS API non-JSON response: {snippet}") from exc
-
-    def _easyquery_available(self, probe):
-        attr = f'_easyquery_{probe}_disabled'
-        if getattr(self, attr, False):
-            return False
-        try:
-            self._nbs_macro_query('A0601', period='LAST1')
-            return True
-        except Exception as exc:
-            setattr(self, attr, True)
-            self.logger.warning(
-                f"  NBS easyquery unavailable for {probe}; using official releases: {exc}")
-            return False
 
     def _fetch_release_links(self, keyword, max_pages=8):
         """Return unique NBS news-release links whose title contains keyword."""
@@ -681,7 +716,7 @@ class NBSFetcher(BaseFetcher):
                 "  NBS v2 WAF throttle detected — aborting all remaining v2 "
                 "requests this run; next scheduled run will retry")
 
-    def _v2_post_json(self, payload, label, pause=0.0):
+    def _v2_post_json(self, payload, label):
         """POST {NBS_V2_BASE}/stream/esData 并解析 JSON，带 WAF 熔断。
 
         限流特征（空 body → JSON 在 char 0 解析失败、连接被远端掐断、
@@ -693,8 +728,12 @@ class NBSFetcher(BaseFetcher):
             if self._waf_tripped:
                 raise NBSThrottledError(
                     f"{label}: skipped — NBS v2 WAF throttled earlier in this run")
-        if pause:
-            self.rate_limit_pause(pause)
+            # A per-worker sleep lets the two city workers burst together.
+            # Space request starts for the entire session, including FoF and retail.
+            wait = self._next_v2_request - time.monotonic()
+            if wait > 0:
+                self.rate_limit_pause(wait)
+            self._next_v2_request = time.monotonic() + 1.5
         try:
             r = self.session.post(f'{NBS_V2_BASE}/stream/esData', json=payload,
                                   headers=NBS_V2_HEADERS, timeout=120,
@@ -738,7 +777,7 @@ class NBSFetcher(BaseFetcher):
             'rootId': NBS_V2_CITYPRICE_ROOT,
         }
         # 网宿 WAF 对突发请求限流（返回非 JSON），必须控制节奏
-        data = self._v2_post_json(payload, f'hp_{city}', pause=0.5)
+        data = self._v2_post_json(payload, f'hp_{city}')
         if data.get('state') != 20000:
             raise ValueError(f"NBS v2 esData error: {str(data)[:200]}")
 
@@ -887,7 +926,7 @@ class NBSFetcher(BaseFetcher):
 
     def _fetch_house_price(self, period='LAST180', latest_date=None):
         """Fetch all 70-city house price indicators via NBS v2 API（主要城市月度价格库）.
-        Makes 70 API calls (one per city, 16 indicators each) in parallel (5 threads).
+        Makes 70 paced API calls (one per city, 16 indicators each, two workers).
         Period: LAST13 for incremental, LAST180 for full refresh (2011-01 起).
         任一城市失败则整体 raise——upsert 无法回滚，宁可整轮不写也不留残缺。
         """
@@ -951,8 +990,8 @@ class NBSFetcher(BaseFetcher):
                     f"{len(errors)} city/cities: {failed}")
 
         self.logger.info(f"  Total: {len(rows)} rows across {api_cities} cities")
-        max_date = max((r[0] for r in rows), default=None)
-        release_after = max_date or (latest_date - timedelta(days=1) if latest_date else None)
+        # Revisit releases even when the API updated only a subset of categories.
+        release_after = latest_date - timedelta(days=40) if latest_date else None
         try:
             release_rows = self._fetch_house_price_releases(after_date=release_after)
         except Exception as exc:
@@ -960,54 +999,9 @@ class NBSFetcher(BaseFetcher):
                 raise
             self.logger.warning(f"  Official NBS release fallback failed: {exc}")
             release_rows = []
-        if release_rows:
-            rows.extend(release_rows)
-            self.logger.info(f"  Added {len(release_rows)} rows from official NBS releases")
-        if not rows:
+        if not rows and not release_rows:
             raise RuntimeError("No NBS house price rows fetched")
-        return rows
-
-    # -- National macro real estate data (NBS easyquery API, hgyd) -----------
-
-    def _nbs_macro_query(self, zb_code, period='LAST20'):
-        """Query NBS easyquery API for national macro indicators (dbcode=hgyd).
-        Returns list of (period_str, indicator_code, indicator_name, value).
-        """
-        params = {
-            'm': 'QueryData',
-            'dbcode': 'hgyd',
-            'rowcode': 'zb',
-            'colcode': 'sj',
-            'wds': '[]',
-            'dfwds': json.dumps([
-                {'wdcode': 'zb', 'valuecode': zb_code},
-                {'wdcode': 'sj', 'valuecode': period},
-            ]),
-            'k1': str(int(time.time() * 1000)),
-        }
-        r = requests.get(NBS_API_URL, params=params, timeout=120, verify=False,
-                         headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'},
-                         proxies=self._cn_proxies)
-        data = self._nbs_json(r)
-        if data.get('returncode') != 200:
-            raise ValueError(f"NBS API error: {data.get('returncode')}")
-
-        # Build indicator name mapping
-        zb_names = {}
-        for w in data['returndata']['wdnodes']:
-            if w.get('wdcode') == 'zb':
-                for node in w['nodes']:
-                    zb_names[node['code']] = node['cname']
-
-        results = []
-        for n in data['returndata']['datanodes']:
-            wds_map = {wd['wdcode']: wd['valuecode'] for wd in n['wds']}
-            zb = wds_map.get('zb', '')
-            sj = wds_map.get('sj', '')
-            val = n['data']['data'] if n['data']['hasdata'] else None
-            results.append((sj, zb, zb_names.get(zb, zb), val))
-
-        return results
+        return rows, release_rows
 
     def _macro_release_codes(self, label, parent):
         if label.startswith('\u623f\u5730\u4ea7\u5f00\u53d1\u6295\u8d44'):
@@ -1100,58 +1094,30 @@ class NBSFetcher(BaseFetcher):
             self.rate_limit_pause(0.5)
         return rows
 
-    def _fetch_one_macro_category(self, zb_code, category_name):
-        """Fetch one macro category. Called in parallel by _fetch_real_estate_macro."""
-        results = self.retry_call(
-            lambda code=zb_code: self._nbs_macro_query(code, period='LAST180'),
-            max_retries=2,
-            backoff=2,
-            label=f'nbs_macro_{zb_code}',
-        )
-        rows = []
-        for sj, indicator_code, indicator_name, val in results:
-            try:
-                record_date = pd.to_datetime(sj, format='%Y%m').date()
-            except Exception:
-                continue
-            rows.append((record_date, indicator_code, indicator_name,
-                         self._to_float(val)))
-        self.logger.info(f"  {zb_code} ({category_name}): {len(rows)} values")
-        return rows
-
     def _fetch_real_estate_macro(self, latest_date=None):
-        """Fetch all national macro real estate indicators (9 categories) in parallel (5 threads)."""
+        """Refresh official cumulative amounts and growth rates, with release fallback."""
+        dts = f'200001MM-{date.today():%Y%m}MM'
         rows = []
-        errors = []
-        items = list(NBS_MACRO_CATEGORIES.items())
-        if self._easyquery_available('macro'):
-            with ThreadPoolExecutor(max_workers=5) as executor:
-                futures = {
-                    executor.submit(self._fetch_one_macro_category, zb_code, cat_name): (zb_code, cat_name)
-                    for zb_code, cat_name in items
-                }
-                for future in as_completed(futures):
-                    zb_code, cat_name = futures[future]
-                    try:
-                        cat_rows = future.result()
-                        rows.extend(cat_rows)
-                    except Exception as e:
-                        if isinstance(e, NBSThrottledError):
-                            self.logger.warning(f"  {zb_code} ({cat_name}): skipped (WAF throttled)")
-                        else:
-                            self.logger.error(f"  {zb_code} ({cat_name}) FAILED: {e}")
-                        errors.append((zb_code, e))
-
-        if errors:
-            failed = ', '.join(code for code, _exc in errors)
-            raise RuntimeError(
-                f"Partial NBS macro fetch failed for "
-                f"{len(errors)} category/categories: {failed}"
-            )
+        for cid, legacy_codes in MACRO_V2_INDICATORS.items():
+            try:
+                blocks = self._nbs_v2_esdata(cid, list(legacy_codes), dts, NBS_V2_MONTHLY_ROOT)
+            except (requests.RequestException, ValueError, NBSThrottledError) as exc:
+                self.logger.warning(f"  Macro catalog {cid} unavailable: {exc}")
+                # The press releases contain the whole table for each month.
+                # Upsert them even if only some API categories could be read.
+                break
+            for block in blocks:
+                period = datetime.strptime(block['code'], '%Y%mMM').date()
+                for observation in block.get('values', []):
+                    code = legacy_codes.get(observation.get('_id'))
+                    value = self._to_float(observation.get('value'))
+                    if code and value is not None and observation.get('da') == '000000000000':
+                        rows.append((period, code, observation['i_showname'].strip(), value))
+            self.rate_limit_pause(0.5)
 
         self.logger.info(f"  Total: {len(rows)} macro indicator rows")
-        max_date = max((r[0] for r in rows), default=None)
-        release_after = max_date or (latest_date - timedelta(days=1) if latest_date else None)
+        # Revisit releases even when the API updated only a subset of categories.
+        release_after = latest_date - timedelta(days=40) if latest_date else None
         try:
             release_rows = self._fetch_macro_releases(after_date=release_after)
         except Exception as exc:
@@ -1159,16 +1125,11 @@ class NBSFetcher(BaseFetcher):
                 raise
             self.logger.warning(f"  Official NBS release fallback failed: {exc}")
             release_rows = []
-        if release_rows:
-            rows.extend(release_rows)
-            self.logger.info(f"  Added {len(release_rows)} rows from official NBS releases")
-        if not rows:
-            if errors:
-                raise RuntimeError(f"No NBS macro rows fetched; {len(errors)} category fetches failed")
-            raise RuntimeError("No NBS macro rows fetched")
-        if not max_date and release_rows:
-            self._last_fetch_partial = True
-        return rows
+        api_keys = {(period, code) for period, code, _, _ in rows}
+        supplement = [row for row in release_rows if row[:2] not in api_keys and row[3] is not None]
+        if not rows and not supplement:
+            raise RuntimeError("No NBS macro rows fetched from the monthly API or releases")
+        return rows, supplement
 
     # -- Flow of funds (NBS 新版数据发布库 API) --------------------------------
 
@@ -1198,20 +1159,7 @@ class NBSFetcher(BaseFetcher):
     def _fof_latest_complete_year_from_db(self, conn):
         cursor = conn.cursor()
         try:
-            placeholders = ', '.join(['%s'] * len(FOF_CORE_VARIABLES))
-            cursor.execute(
-                f"""
-                SELECT `year` FROM cn_flow_of_funds
-                WHERE variable IN ({placeholders})
-                GROUP BY `year`
-                HAVING COUNT(DISTINCT variable) = %s
-                ORDER BY CAST(`year` AS UNSIGNED) DESC
-                LIMIT 1
-                """,
-                (*FOF_CORE_VARIABLES, len(FOF_CORE_VARIABLES)),
-            )
-            row = cursor.fetchone()
-            return int(row[0]) if row else None
+            return latest_complete_fof_year(cursor)
         except Exception:
             return None
         finally:
@@ -1539,27 +1487,17 @@ class NBSFetcher(BaseFetcher):
                 raise
             self.logger.warning(f"  Retail release fallback failed: {exc}")
             release_cells = {}
-        added = 0
-        for key, fields in release_cells.items():
-            tgt = cells.setdefault(key, {})
-            for field, val in fields.items():
-                if tgt.get(field) is None:
-                    tgt[field] = val
-                    added += 1
-        if added:
-            self.logger.info(f"  Retail: {added} cells added from official releases")
-        if not cells:
-            raise RuntimeError("No retail rows fetched")
-        if api_max_date is None and release_cells:
-            self._last_fetch_partial = True
+        def to_rows(source_cells):
+            rows = []
+            for (record_date, code), fields in sorted(source_cells.items()):
+                values = [fields.get(field) for field in RETAIL_FIELDS]
+                if any(value is not None for value in values):
+                    rows.append((record_date, code, code_names.get(code, code), *values))
+            return rows
 
-        rows = []
-        for (record_date, code), fields in sorted(cells.items()):
-            vals = [fields.get(f) for f in RETAIL_FIELDS]
-            if all(v is None for v in vals):
-                continue
-            rows.append((record_date, code, code_names.get(code, code), *vals))
-        return rows
+        if not cells and not release_cells:
+            raise RuntimeError("No retail rows fetched")
+        return to_rows(cells), to_rows(release_cells)
 
     # -- Main entry ---------------------------------------------------------
 
@@ -1572,8 +1510,8 @@ class NBSFetcher(BaseFetcher):
         conn = self.get_connection()
         try:
             self.ensure_table(conn, series_config['create_sql'])
-            self._last_fetch_partial = False
 
+            supplement = []
             # Incremental: LAST13 if table has data, LAST180 if empty
             # (NBS_HOUSE_FULL=1 强制全量 2011-01 起重灌，用于历史数据修复)
             if func_name == '_fetch_house_price':
@@ -1584,17 +1522,16 @@ class NBSFetcher(BaseFetcher):
                 else:
                     period = 'LAST180'
                     self.logger.info(f"  Fetching {table} (full LAST180 = 2011-01+)...")
-                rows = fetch_func(period=period, latest_date=latest)
+                rows, supplement = fetch_func(period=period, latest_date=latest)
             elif func_name in ('_fetch_real_estate_macro', '_fetch_retail_sales'):
                 latest = self.get_latest_date(conn, table)
-                self.logger.info(f"  Fetching {table} (latest: {latest})...")
-                rows = fetch_func(latest_date=latest)
+                rows, supplement = fetch_func(latest_date=latest)
             else:
                 self.logger.info(f"  Fetching {table}...")
                 rows = fetch_func()
-            self.logger.info(f"  Got {len(rows)} rows for {table}")
+            self.logger.info(f"  Got {len(rows)} rows and {len(supplement)} release rows for {table}")
 
-            if series_config.get('strategy') == 'truncate' and not self._last_fetch_partial:
+            if series_config.get('strategy') == 'truncate':
                 self.truncate_and_insert(
                     conn, table, series_config['columns'], rows
                 )
@@ -1604,6 +1541,14 @@ class NBSFetcher(BaseFetcher):
                     on_duplicate_update=series_config.get('update_columns'),
                     coalesce=series_config.get('coalesce_update', False),
                 )
+                # A release can overlap the API and omit or round individual
+                # cells. Preserve both the API readings and prior non-NULLs.
+                if supplement:
+                    self.upsert_rows(
+                        conn, table, series_config['columns'], supplement,
+                        on_duplicate_update=series_config['update_columns'],
+                        fill_missing_only=True,
+                    )
             self.rate_limit_pause(1.0)
         finally:
             if conn.is_connected():

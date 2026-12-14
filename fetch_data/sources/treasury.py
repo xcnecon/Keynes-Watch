@@ -73,6 +73,7 @@ class TreasuryFetcher(BaseFetcher):
                 '&field_tdr_date_value={year}'
             ),
             'prefix': 'BC_',
+            'first_year': 1990,
             'type_label': 'Nominal Treasury',
             'date_column': 'record_date',
         },
@@ -103,6 +104,7 @@ class TreasuryFetcher(BaseFetcher):
                 '&field_tdr_date_value={year}'
             ),
             'prefix': 'TC_',
+            'first_year': 2003,
             'type_label': 'Real Treasury',
             'date_column': 'record_date',
         },
@@ -191,12 +193,12 @@ class TreasuryFetcher(BaseFetcher):
             self.ensure_table(conn, create_sql)
             latest_date = self.get_latest_date(conn, table, date_column)
 
-            # Determine year range: if table is empty, backfill from 1990
+            # Before each feed's first publication year the API returns 404.
             current_year = datetime.today().year
             if latest_date:
                 start_year = pd.to_datetime(latest_date).year
             else:
-                start_year = 1990
+                start_year = series_config['first_year']
 
             all_parsed = []
             for year in range(start_year, current_year + 1):

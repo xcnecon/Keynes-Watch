@@ -18,7 +18,7 @@ import re
 import sys
 import math
 import threading
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 import akshare as ak
 import pandas as pd
@@ -185,7 +185,7 @@ class PBOCFetcher(BaseFetcher):
             'strategy': 'truncate',
             'fetch_func': '_fetch_rrr',
         },
-        # ---- SHIBOR (truncate + insert) ----
+        # ---- SHIBOR (Eastmoney history with a rolling revision window) ----
         {
             'table': 'pboc_shibor',
             'create_sql': """
@@ -215,7 +215,7 @@ class PBOCFetcher(BaseFetcher):
                         '2w_rate', '2w_change', '1m_rate', '1m_change',
                         '3m_rate', '3m_change', '6m_rate', '6m_change',
                         '9m_rate', '9m_change', '1y_rate', '1y_change'],
-            'strategy': 'truncate',
+            'strategy': 'upsert',
             'fetch_func': '_fetch_shibor',
         },
         # ---- Policy Rates: SLF 7-day (corridor ceiling) + IOER (corridor floor) ----
@@ -813,10 +813,14 @@ class PBOCFetcher(BaseFetcher):
                     continue
                 if max(columns.values()) >= len(cells):
                     continue
-                tenor_match = re.fullmatch(r'(\d+)天', cells[columns['tenor']])
-                if not tenor_match:
-                    continue
-                tenor = int(tenor_match[1])
+                tenor_text = cells[columns['tenor']]
+                if tenor_text == '隔夜':
+                    tenor = 1
+                else:
+                    tenor_match = re.fullmatch(r'(\d+)天', tenor_text)
+                    if not tenor_match:
+                        continue
+                    tenor = int(tenor_match[1])
 
                 def number(cell):
                     match = re.fullmatch(r'([\d,.]+)(?:%|％|亿元)?', cell)
@@ -834,6 +838,14 @@ class PBOCFetcher(BaseFetcher):
                 if tenor in results and results[tenor] != row:
                     raise ValueError(f'OMO {trade_date}: conflicting {tenor}-day rows')
                 results[tenor] = row
+        # Mixed-tenor notices can put only the 7-day auction in the table,
+        # and state the overnight volume separately without publishing a rate.
+        overnight = re.search(r'开展了([\d,.]+)亿元隔夜逆回购操作', text)
+        if overnight:
+            volume = float(overnight[1].replace(',', ''))
+            if 1 in results and results[1][3] != volume:
+                raise ValueError(f'OMO {trade_date}: conflicting overnight volumes')
+            results.setdefault(1, (trade_date, 1, None, volume))
         return list(results.values())
 
     def _fetch_omo(self, latest_date=None, _conn=None):
@@ -864,6 +876,14 @@ class PBOCFetcher(BaseFetcher):
                 if bad and bad[0]:
                     before_bad = pd.to_datetime(bad[0]).date() - timedelta(days=1)
                     since = min(since, before_bad) if since else None
+                # The June 29 bulletin published both tenors. Older parsers
+                # stored only 7D and then advanced the whole table's watermark.
+                first_mixed = date(2026, 6, 29)
+                if since and since >= first_mixed:
+                    cursor.execute('SELECT 1 FROM pboc_omo WHERE trade_date=%s AND tenor=1',
+                                   (first_mixed,))
+                    if not cursor.fetchone():
+                        since = first_mixed - timedelta(days=1)
             finally:
                 cursor.close()
         latest_str = since.isoformat() if since else None
@@ -1056,35 +1076,44 @@ class PBOCFetcher(BaseFetcher):
         self.logger.info(f'  Repo fixing fetch done: {total_saved} rows')
         return []
 
-    def _fetch_shibor(self):
-        """Fetch SHIBOR rates via ak.macro_china_shibor_all()."""
-        df = self.retry_call(ak.macro_china_shibor_all, label='macro_china_shibor_all')
-        rows = []
-        cols = df.columns.tolist()
-        for _, r in df.iterrows():
-            trade_date = pd.to_datetime(r.iloc[0], errors='coerce')
-            if pd.isna(trade_date):
-                continue
-            rows.append((
-                trade_date.date(),
-                self._to_float(r.iloc[1] if len(cols) > 1 else None),    # O/N rate
-                self._to_float(r.iloc[2] if len(cols) > 2 else None),    # O/N change
-                self._to_float(r.iloc[3] if len(cols) > 3 else None),    # 1W rate
-                self._to_float(r.iloc[4] if len(cols) > 4 else None),    # 1W change
-                self._to_float(r.iloc[5] if len(cols) > 5 else None),    # 2W rate
-                self._to_float(r.iloc[6] if len(cols) > 6 else None),    # 2W change
-                self._to_float(r.iloc[7] if len(cols) > 7 else None),    # 1M rate
-                self._to_float(r.iloc[8] if len(cols) > 8 else None),    # 1M change
-                self._to_float(r.iloc[9] if len(cols) > 9 else None),    # 3M rate
-                self._to_float(r.iloc[10] if len(cols) > 10 else None),  # 3M change
-                self._to_float(r.iloc[11] if len(cols) > 11 else None),  # 6M rate
-                self._to_float(r.iloc[12] if len(cols) > 12 else None),  # 6M change
-                self._to_float(r.iloc[13] if len(cols) > 13 else None),  # 9M rate
-                self._to_float(r.iloc[14] if len(cols) > 14 else None),  # 9M change
-                self._to_float(r.iloc[15] if len(cols) > 15 else None),  # 1Y rate
-                self._to_float(r.iloc[16] if len(cols) > 16 else None),  # 1Y change
-            ))
-        return rows
+    def _fetch_shibor(self, latest_date=None):
+        """Read the Eastmoney SHIBOR feed by date and tenor; changes are in bp."""
+        tenors = ('001', '101', '102', '201', '203', '206', '209', '301')
+        filters = '(MARKET_CODE="001")(CURRENCY_CODE="CNY")'
+        if latest_date:
+            start = latest_date - timedelta(days=31)
+            filters += f"(REPORT_DATE>='{start.isoformat()}')"
+        params = {
+            'reportName': 'RPT_IMP_INTRESTRATEN',
+            'columns': 'REPORT_DATE,IR_RATE,CHANGE_RATE,INDICATOR_ID',
+            'filter': filters, 'pageSize': 500, 'pageNumber': 1,
+            'sortColumns': 'REPORT_DATE,INDICATOR_ID', 'sortTypes': '1,1',
+            'source': 'WEB', 'client': 'WEB',
+        }
+        rates = {}
+        while True:
+            response = self.session.get('https://datacenter-web.eastmoney.com/api/data/v1/get',
+                                        params=params, timeout=30)
+            response.raise_for_status()
+            result = response.json().get('result')
+            if not result or not result.get('data'):
+                raise ValueError('SHIBOR feed returned no observations')
+            for observation in result['data']:
+                tenor = observation['INDICATOR_ID']
+                if tenor not in tenors:
+                    continue
+                day = datetime.fromisoformat(observation['REPORT_DATE']).date()
+                rate = self._to_float(observation['IR_RATE'])
+                if rate is not None:
+                    rates.setdefault(day, {})[tenor] = (rate, self._to_float(observation['CHANGE_RATE']))
+            if params['pageNumber'] >= result['pages']:
+                break
+            params['pageNumber'] += 1
+            self.rate_limit_pause()
+        if not rates or (latest_date and max(rates) < latest_date):
+            raise ValueError('SHIBOR feed has empty or regressed history')
+        return [(day, *(value for tenor in tenors for value in quotes.get(tenor, (None, None))))
+                for day, quotes in sorted(rates.items())]
 
     def _fetch_balance_sheet(self):
         """Fetch PBOC balance sheet from Sina's macro endpoint."""
@@ -1266,6 +1295,8 @@ class PBOCFetcher(BaseFetcher):
                 latest_date = self.get_latest_date(conn, table, date_col)
                 self.logger.info(f"  Fetching {table} (incremental, latest: {latest_date})...")
                 rows = fetch_func(latest_date=latest_date, _conn=conn)
+            elif table == 'pboc_shibor':
+                rows = fetch_func(self.get_latest_date(conn, table, 'trade_date'))
             else:
                 self.logger.info(f"  Fetching {table} from AKShare...")
                 rows = fetch_func()
@@ -1283,7 +1314,8 @@ class PBOCFetcher(BaseFetcher):
             else:
                 self.upsert_rows(
                     conn, table, series_config['columns'], rows,
-                    on_duplicate_update=series_config.get('update_columns'),
+                    on_duplicate_update=series_config.get('update_columns', series_config['columns'][1:]),
+                    coalesce=(table == 'pboc_shibor'),
                 )
             self.rate_limit_pause(1.0)
         finally:

@@ -222,7 +222,7 @@ class BaseFetcher:
             cursor.close()
 
     def upsert_rows(self, conn, table_name, columns, rows,
-                     on_duplicate_update=None, coalesce=False):
+                     on_duplicate_update=None, coalesce=False, fill_missing_only=False):
         """INSERT ... ON DUPLICATE KEY UPDATE.
 
         Args:
@@ -231,6 +231,8 @@ class BaseFetcher:
             coalesce: if True, update columns with COALESCE(VALUES(col), col)
                 so an incoming NULL never wipes an existing value (protects
                 against transient upstream blanks on re-fetched rows).
+            fill_missing_only: retain any existing non-NULL value. Used for
+                rounded press-release data that supplements a detailed series.
         """
         if not rows:
             return 0
@@ -240,6 +242,8 @@ class BaseFetcher:
         if on_duplicate_update:
             tpl = ("{col} = COALESCE(VALUES({col}), {col})" if coalesce
                    else "{col} = VALUES({col})")
+            if fill_missing_only:
+                tpl = "{col} = COALESCE({col}, VALUES({col}))"
             updates = ', '.join(
                 tpl.format(col=col) for col in on_duplicate_update
             )
